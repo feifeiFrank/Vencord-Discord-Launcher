@@ -60,28 +60,38 @@ $original = (Get-FileHash -LiteralPath (Join-Path $app "resources\app.asar") -Al
 
 # The installer writes dist in APPDATA. Only the running Vencord JS creates settings
 # in this separate profile after the launcher restores VENCORD_USER_DATA_DIR.
-$env:VENCORD_USER_DATA_DIR = Join-Path $work "LaunchProbe"
-$settings = Join-Path $env:VENCORD_USER_DATA_DIR "settings"
-try {
-    & (Join-Path $PSScriptRoot "..\windows\run.ps1") -Standalone -ForceDownload
-    if ($LASTEXITCODE -ne 0) { throw "The Windows launcher failed." }
-    $backup = (Get-FileHash -LiteralPath (Join-Path $app "resources\_app.asar") -Algorithm SHA256).Hash
-    if ($backup -ne $original) { throw "The installer did not preserve the original app.asar." }
-    Write-Host "Verified the original Discord archive after patching."
-
-    $deadline = [DateTime]::UtcNow.AddSeconds(60)
-    do {
-        Start-Sleep -Seconds 1
-        $running = Get-Process -Name Discord -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
-        if ($running -and (Test-Path -LiteralPath $settings -PathType Container)) {
-            Write-Host "Discord $version started and loaded Vencord in a new profile."
-            return
+$share = New-Item -ItemType Directory -Path (Join-Path $work "Discord with Vencord Portable Windows")
+$cmd = Join-Path $share.FullName "VencordLauncher.cmd"
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\windows\VencordLauncher.cmd") -Destination $cmd
+foreach ($mode in "CMD", "PowerShell") {
+    $env:VENCORD_USER_DATA_DIR = Join-Path $work "LaunchProbe-$mode"
+    $settings = Join-Path $env:VENCORD_USER_DATA_DIR "settings"
+    try {
+        Write-Host "Testing $mode"
+        if ($mode -eq "CMD") {
+            & $cmd
+        } else {
+            & (Join-Path $PSScriptRoot "..\windows\run.ps1") -Standalone
         }
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw "Discord or Vencord did not start within 60 seconds. Client running: $([bool]$running)."
-}
-finally {
-    Get-Process -Name Discord -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $exe } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+        if ($LASTEXITCODE -ne 0) { throw "The Windows launcher failed." }
+        $backup = (Get-FileHash -LiteralPath (Join-Path $app "resources\_app.asar") -Algorithm SHA256).Hash
+        if ($backup -ne $original) { throw "The installer did not preserve the original app.asar." }
+        Write-Host "Verified the original Discord archive after patching."
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        do {
+            Start-Sleep -Seconds 1
+            $running = Get-Process -Name Discord -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+            $loaded = $running -and (Test-Path -LiteralPath $settings -PathType Container)
+        } while (-not $loaded -and [DateTime]::UtcNow -lt $deadline)
+        if (-not $loaded) {
+            throw "Discord or Vencord did not start within 60 seconds. Client running: $([bool]$running)."
+        }
+        Write-Host "Discord $version started and loaded Vencord in a new profile."
+    }
+    finally {
+        Get-Process -Name Discord -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $exe } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+    }
 }
