@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 - 2026-12-19
+
+- Fix “Discord app.asar not found” on macOS by locating the versioned Discord client in Application Support. Ask for the specific folder when macOS restricts access. Keep support for older installations.
+- Fix Windows downloads by reading the installer size and SHA-256 digest from GitHub release metadata. Check the runtime files and patch before starting Discord.
+- Add tests for macOS version selection and a Windows test that patches and starts Discord Stable.
+
 ## 0.4.0 - 2026-08-11
 
 - Focus the macOS release on Apple Silicon and remove the Intel `x86_64` slice. Intel users should remain on the v0.3.1 universal release.
