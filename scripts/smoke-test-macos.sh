@@ -141,6 +141,51 @@ if [[ "$MODE" == "--download" ]]; then
     grep -F 'Restarting Discord to load the Vencord update' "$LOG_PATH" >/dev/null
 fi
 
+# Recent macOS versions launch an Electron bundle from a versioned directory.
+SUPPORT="$TEST_ROOT/Application Support/discord"
+ENTRY="$TEST_ROOT/Applications/Discord.app"
+STATE="$SUPPORT/install-state/app.toml"
+mkdir -p "$ENTRY/Contents/Resources" "$SUPPORT/install-state"
+touch "$ENTRY/Contents/Resources/launcher.conf"
+for version in 0.0.9 0.0.10 0.0.12; do
+    contents="$SUPPORT/app-$version/Discord.app/Contents"
+    mkdir -p "$contents/Resources" "$contents/MacOS"
+    cp "$ORIGINAL_ASAR" "$contents/Resources/app.asar"
+    touch "$contents/MacOS/Discord"
+    chmod +x "$contents/MacOS/Discord"
+    plutil -create xml1 "$contents/Info.plist"
+    plutil -insert CFBundleIdentifier -string com.hnc.Discord "$contents/Info.plist"
+    plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+done
+plutil -replace CFBundleIdentifier -string com.hnc.DiscordPTB "$SUPPORT/app-0.0.12/Discord.app/Contents/Info.plist"
+run_split_install() {
+    DISCORD_APP_PATH="$ENTRY" DISCORD_SUPPORT_DIR="$SUPPORT" \
+    VENCORD_USER_DATA_DIR="$VENCORD_DATA" VENCORD_FORCE_UPDATE=0 \
+    DISCORD_WITH_VENCORD_HEADLESS=1 DISCORD_WITH_VENCORD_SKIP_LAUNCH=1 \
+    DISCORD_WITH_VENCORD_LOG_PATH="$LOG_PATH" "$EXECUTABLE"
+}
+for invalid in '0.0.11' '../another' '0.0.12'; do
+    print -r -- "next = \"$invalid\"" >"$STATE"
+    if run_split_install 2>"$TEST_ROOT/invalid.log"; then
+        echo "Unexpectedly accepted invalid or missing build $invalid" >&2
+        exit 1
+    fi
+    grep -F 'Vencord setup failed' "$TEST_ROOT/invalid.log" >/dev/null
+    if grep -F 'Closing Discord' "$LOG_PATH" >/dev/null; then exit 1; fi
+done
+print -r -- 'next = "0.0.9"' >"$STATE"
+run_split_install
+cmp "$ORIGINAL_ASAR" "$SUPPORT/app-0.0.9/Discord.app/Contents/Resources/_app.asar"
+cmp "$ORIGINAL_ASAR" "$SUPPORT/app-0.0.10/Discord.app/Contents/Resources/app.asar"
+run_split_install
+grep -F 'Discord is already patched' "$LOG_PATH" >/dev/null
+mv "$STATE" "$STATE.saved"
+run_split_install
+cmp "$ORIGINAL_ASAR" "$SUPPORT/app-0.0.10/Discord.app/Contents/Resources/_app.asar"
+cmp "$ORIGINAL_ASAR" "$SUPPORT/app-0.0.12/Discord.app/Contents/Resources/app.asar"
+[[ ! -e "$ENTRY/Contents/Resources/app.asar" ]]
+echo "Versioned Discord installation checks passed"
+
 LOCK_LOG_PATH="$TEST_ROOT/existing-launch.log"
 LOCK_STDERR_PATH="$TEST_ROOT/lock-stderr.log"
 LOCK_HOLDER_STDERR_PATH="$TEST_ROOT/lock-holder-stderr.log"

@@ -21,6 +21,8 @@ static BOOL UpdatedVencord = NO;
 static BOOL PatchedDiscord = NO;
 static BOOL LaunchedDiscord = NO;
 static BOOL DiscordFileOperationFailed = NO;
+// Discord's macOS launcher and the Electron bundle it starts can be separate.
+static NSString *DiscordPatchBundle = nil;
 static const unsigned long long MaxWrapperSize = 1024 * 1024;
 static const NSTimeInterval VencordUpdateCheckInterval = 60 * 60;
 static BOOL SetError(NSError **error, NSString *message);
@@ -39,7 +41,7 @@ static NSString *LauncherLogPath(void) {
 }
 
 static NSString *DiscordResourcesPath(void) {
-    return [DiscordAppPath() stringByAppendingPathComponent:@"Contents/Resources"];
+    return [DiscordPatchBundle stringByAppendingPathComponent:@"Contents/Resources"];
 }
 
 static NSString *AppAsarPath(void) {
@@ -169,6 +171,71 @@ static BOOL OpenLog(NSError **error) {
     }
     [LogHandle truncateFileAtOffset:0];
     LogWasOpened = YES;
+    return YES;
+}
+
+static BOOL HasDiscordArchive(NSString *bundle) {
+    NSString *path = [bundle stringByAppendingPathComponent:@"Contents/Resources/app.asar"];
+    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    return [attributes[NSFileType] isEqual:NSFileTypeRegular] && [attributes[NSFileSize] unsignedLongLongValue] > 0;
+}
+
+static BOOL SelectDiscordPatchBundle(NSError **error) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *entry = DiscordAppPath();
+    NSDictionary *env = [NSProcessInfo processInfo].environment;
+    NSString *support = env[@"DISCORD_SUPPORT_DIR"];
+    // An explicit app path must never silently redirect a test or custom install
+    // to the user's real Discord data.
+    if (!support.length && ![env[@"DISCORD_APP_PATH"] length]) {
+        support = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/discord"];
+    }
+    if (HasDiscordArchive(entry) && ![fm fileExistsAtPath:[entry stringByAppendingPathComponent:@"Contents/Resources/launcher.conf"]]) {
+        DiscordPatchBundle = entry;
+        return YES;
+    }
+
+    NSString *statePath = [support stringByAppendingPathComponent:@"install-state/app.toml"];
+    NSString *nextVersion = nil;
+    if (support.length && [fm fileExistsAtPath:statePath]) {
+        NSString *state = [NSString stringWithContentsOfFile:statePath encoding:NSUTF8StringEncoding error:error];
+        if (!state) return NO;
+        NSRegularExpression *next = [NSRegularExpression regularExpressionWithPattern:
+            @"(?m)^[ \\t]*next[ \\t]*=[ \\t]*\"([0-9]+\\.[0-9]+\\.[0-9]+)\"[ \\t]*(?:#.*)?$" options:0 error:nil];
+        NSTextCheckingResult *match = [next firstMatchInString:state options:0 range:NSMakeRange(0, state.length)];
+        if (match) {
+            nextVersion = [state substringWithRange:[match rangeAtIndex:1]];
+        } else if ([state rangeOfString:@"(?m)^[ \\t]*next[ \\t]*=" options:NSRegularExpressionSearch].location != NSNotFound) {
+            return SetError(error, @"Discord’s update information is invalid. Open Discord to finish updating, then try again.");
+        }
+    }
+
+    NSArray *folders = nextVersion ? @[[@"app-" stringByAppendingString:nextVersion]]
+        : (support.length ? [fm contentsOfDirectoryAtPath:support error:nil] : nil);
+    NSString *best = nil;
+    NSString *bestVersion = nil;
+    for (NSString *folder in folders) {
+        if ([folder rangeOfString:@"^app-[0-9]+\\.[0-9]+\\.[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound) continue;
+        NSString *version = [folder substringFromIndex:4];
+        NSString *relative = [folder stringByAppendingPathComponent:@"Discord.app/Contents/Resources"];
+        NSString *resources = [support.stringByResolvingSymlinksInPath stringByAppendingPathComponent:relative];
+        if (![resources.stringByResolvingSymlinksInPath isEqualToString:resources]) continue;
+        NSString *bundle = resources.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+        if (!HasDiscordArchive(bundle) ||
+            ![fm isExecutableFileAtPath:[bundle stringByAppendingPathComponent:@"Contents/MacOS/Discord"]]) continue;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[bundle stringByAppendingPathComponent:@"Contents/Info.plist"]];
+        if (![info[@"CFBundleIdentifier"] isEqual:@"com.hnc.Discord"] ||
+            ![info[@"CFBundleShortVersionString"] isEqual:version]) continue;
+        if (!best || [version compare:bestVersion options:NSNumericSearch] == NSOrderedDescending) {
+            best = bundle;
+            bestVersion = version;
+        }
+    }
+    if (!best) {
+        return SetError(error, @"Couldn’t find a complete Discord installation. Open Discord once, let it finish updating, then try again.");
+    }
+    DiscordPatchBundle = best;
+    LogMessage(@"info", @"Selected Discord runtime %@", bestVersion);
     return YES;
 }
 
@@ -798,22 +865,25 @@ static BOOL RunLauncher(NSError **error) {
         return SetError(error, [NSString stringWithFormat:@"Discord not found at %@", DiscordAppPath()]);
     }
 
-    if (!DownloadVencordDist(error)) {
+    if (!SelectDiscordPatchBundle(error) || !DownloadVencordDist(error) || !SelectDiscordPatchBundle(error)) {
         return NO;
     }
 
     BOOL discordAlreadyPatched = IsDiscordPatched();
-    if (discordAlreadyPatched && UpdatedVencord) {
-        ReportStage(@"Restarting Discord to load the Vencord update…", 0.80);
+    if (!discordAlreadyPatched || UpdatedVencord) {
+        ReportStage(discordAlreadyPatched ? @"Restarting Discord to load the Vencord update…"
+                                          : @"Closing Discord before applying Vencord…", 0.80);
         CloseDiscordIfRunning();
+        // Quitting can commit a pending client update. Pin the target again
+        // before moving either archive and keep it fixed for the entire patch.
+        if (!SelectDiscordPatchBundle(error)) return NO;
+        discordAlreadyPatched = IsDiscordPatched();
     }
 
     if (discordAlreadyPatched) {
         LogMessage(@"info", @"Discord is already patched");
         ReportStage(@"Discord already has Vencord installed.", 0.82);
     } else {
-        ReportStage(@"Closing Discord before applying Vencord…", 0.80);
-        CloseDiscordIfRunning();
         ReportStage(@"Preparing Discord for Vencord…", 0.85);
         if (!PrepareDiscordForPatch(error)) {
             return NO;
