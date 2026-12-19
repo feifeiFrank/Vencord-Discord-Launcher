@@ -180,6 +180,40 @@ static BOOL HasDiscordArchive(NSString *bundle) {
     return [attributes[NSFileType] isEqual:NSFileTypeRegular] && [attributes[NSFileSize] unsignedLongLongValue] > 0;
 }
 
+static BOOL AskForDiscordFolder(NSString *folder) {
+    if (ShouldRunHeadless()) return NO;
+    __block BOOL approved = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.canCreateDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.directoryURL = [NSURL fileURLWithPath:folder isDirectory:YES];
+        panel.message = [folder.lastPathComponent isEqualToString:@"install-state"]
+            ? @"Choose “install-state” so the launcher can check which version of Discord will open."
+            : [NSString stringWithFormat:@"Choose “%@” so the launcher can apply Vencord to this version of Discord.", folder.lastPathComponent];
+        panel.prompt = @"Use This Folder";
+        if ([panel runModal] == NSModalResponseOK) {
+            approved = [panel.URL.path.stringByStandardizingPath isEqualToString:folder.stringByStandardizingPath];
+        }
+    });
+    return approved;
+}
+
+static BOOL ReadDiscordState(NSString *support, NSString **state, NSArray **folders, NSError **error) {
+    NSString *path = [support stringByAppendingPathComponent:@"install-state/app.toml"];
+    NSError *readError = nil;
+    *state = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&readError];
+    if (*state) return YES;
+    if ([readError.domain isEqual:NSCocoaErrorDomain] && readError.code == NSFileReadNoSuchFileError) {
+        *folders = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:support error:&readError];
+        if (*folders || readError.code == NSFileReadNoSuchFileError) return YES;
+    }
+    if (error) *error = readError;
+    return NO;
+}
+
 static BOOL SelectDiscordPatchBundle(NSError **error) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *entry = DiscordAppPath();
@@ -195,23 +229,36 @@ static BOOL SelectDiscordPatchBundle(NSError **error) {
         return YES;
     }
 
-    NSString *statePath = [support stringByAppendingPathComponent:@"install-state/app.toml"];
+    NSString *state = nil;
+    NSArray *folders = nil;
+    BOOL canRequestAccess = !ShouldRunHeadless() && ![env[@"DISCORD_APP_PATH"] length] && ![env[@"DISCORD_SUPPORT_DIR"] length];
+    NSError *readError = nil;
+    if (support.length && !ReadDiscordState(support, &state, &folders, &readError)) {
+        if (canRequestAccess && [readError.domain isEqual:NSCocoaErrorDomain] && readError.code == NSFileReadNoPermissionError) {
+            NSString *stateFolder = [support stringByAppendingPathComponent:@"install-state"];
+            ReportStage(@"Waiting for access to Discord’s version information…", 0.06);
+            if (!AskForDiscordFolder(stateFolder) || !ReadDiscordState(support, &state, &folders, &readError)) {
+                return SetError(error, @"Couldn’t read Discord’s version information. Reopen the launcher and choose the “install-state” folder.");
+            }
+        } else {
+            if (error) *error = readError;
+            return NO;
+        }
+    }
     NSString *nextVersion = nil;
-    if (support.length && [fm fileExistsAtPath:statePath]) {
-        NSString *state = [NSString stringWithContentsOfFile:statePath encoding:NSUTF8StringEncoding error:error];
-        if (!state) return NO;
+    if (state) {
         NSRegularExpression *next = [NSRegularExpression regularExpressionWithPattern:
             @"(?m)^[ \\t]*next[ \\t]*=[ \\t]*\"([0-9]+\\.[0-9]+\\.[0-9]+)\"[ \\t]*(?:#.*)?$" options:0 error:nil];
         NSTextCheckingResult *match = [next firstMatchInString:state options:0 range:NSMakeRange(0, state.length)];
         if (match) {
             nextVersion = [state substringWithRange:[match rangeAtIndex:1]];
+            folders = @[[@"app-" stringByAppendingString:nextVersion]];
         } else if ([state rangeOfString:@"(?m)^[ \\t]*next[ \\t]*=" options:NSRegularExpressionSearch].location != NSNotFound) {
             return SetError(error, @"Discord’s update information is invalid. Open Discord to finish updating, then try again.");
         }
     }
 
-    NSArray *folders = nextVersion ? @[[@"app-" stringByAppendingString:nextVersion]]
-        : (support.length ? [fm contentsOfDirectoryAtPath:support error:nil] : nil);
+    if (state && !nextVersion) folders = [fm contentsOfDirectoryAtPath:support error:nil];
     NSString *best = nil;
     NSString *bestVersion = nil;
     for (NSString *folder in folders) {
@@ -223,7 +270,15 @@ static BOOL SelectDiscordPatchBundle(NSError **error) {
         NSString *bundle = resources.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
         if (!HasDiscordArchive(bundle) ||
             ![fm isExecutableFileAtPath:[bundle stringByAppendingPathComponent:@"Contents/MacOS/Discord"]]) continue;
-        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[bundle stringByAppendingPathComponent:@"Contents/Info.plist"]];
+        NSString *infoPath = [bundle stringByAppendingPathComponent:@"Contents/Info.plist"];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+        if (canRequestAccess && nextVersion && (!info || ![fm isReadableFileAtPath:[resources stringByAppendingPathComponent:@"app.asar"]])) {
+            ReportStage(@"Waiting for access to the Discord client…", 0.08);
+            if (!AskForDiscordFolder(bundle.stringByDeletingLastPathComponent)) {
+                return SetError(error, @"Couldn’t access the Discord client. Reopen the launcher and choose the indicated version folder.");
+            }
+            info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+        }
         if (![info[@"CFBundleIdentifier"] isEqual:@"com.hnc.Discord"] ||
             ![info[@"CFBundleShortVersionString"] isEqual:version]) continue;
         if (!best || [version compare:bestVersion options:NSNumericSearch] == NSOrderedDescending) {
@@ -232,7 +287,7 @@ static BOOL SelectDiscordPatchBundle(NSError **error) {
         }
     }
     if (!best) {
-        return SetError(error, @"Couldn’t find a complete Discord installation. Open Discord once, let it finish updating, then try again.");
+        return SetError(error, @"Couldn’t find a complete Discord installation. Open Discord once to finish updating, then try again.");
     }
     DiscordPatchBundle = best;
     LogMessage(@"info", @"Selected Discord runtime %@", bestVersion);

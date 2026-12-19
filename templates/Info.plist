@@ -22,5 +22,7 @@
 	<string>NSApplication</string>
 	<key>NSSystemAdministrationUsageDescription</key>
 	<string>Discord with Vencord Portable needs to update Discord.app's app.asar wrapper so Vencord can load before Discord starts.</string>
+	<key>NSAppDataUsageDescription</key>
+	<string>The launcher needs access to the Discord folder to find the current version and apply Vencord.</string>
 </dict>
 </plist>
